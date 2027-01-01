@@ -1,0 +1,185 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Loyiha
+        run: |
+          mkdir -p app/src/main/java/uz/tahorat
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'uz.tahorat'
+            compileSdk 34
+            defaultConfig { applicationId 'uz.tahorat'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+            <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
+            <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+            <application android:label="Tahorat holati" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <receiver android:name=".Alarm" android:exported="false">
+                <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/></intent-filter>
+              </receiver>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/uz/tahorat/Times.java <<'EOF'
+          package uz.tahorat;
+          import java.time.*;
+          class Times {
+            static final String[] NAMES = {"Bomdod", "Peshin", "Asr", "Shom", "Xufton"};
+            static final double LAT = Math.toRadians(40.3864), LON = 71.7864;
+            static final ZoneId ZONE = ZoneId.of("Asia/Tashkent");
+            static ZonedDateTime[] of(LocalDate day) {
+              double d = day.toEpochDay() - 10957 - 5.0 / 24;
+              double g = Math.toRadians(357.529 + 0.98560028 * d);
+              double q = 280.459 + 0.98564736 * d;
+              double l = Math.toRadians(q + 1.915 * Math.sin(g) + 0.020 * Math.sin(2 * g));
+              double e = Math.toRadians(23.439 - 0.00000036 * d);
+              double ra = Math.toDegrees(Math.atan2(Math.cos(e) * Math.sin(l), Math.cos(l))) / 15;
+              double dec = Math.asin(Math.sin(e) * Math.sin(l));
+              double eqt = ((q / 15 - ra) % 24 + 36) % 24 - 12;
+              double noon = 17 - LON / 15 - eqt;
+              double asr = Math.atan(1 / (2 + Math.tan(Math.abs(LAT - dec))));
+              double set = hours(Math.toRadians(-0.833), dec);
+              double[] h = {noon - hours(Math.toRadians(-15.5), dec), noon,
+                noon + hours(asr, dec), noon + set, noon + hours(Math.toRadians(-15), dec)};
+              ZonedDateTime[] r = new ZonedDateTime[5];
+              for (int i = 0; i < 5; i++) r[i] = day.atStartOfDay(ZONE).plusMinutes(Math.round(h[i] * 60));
+              return r;
+            }
+            static double hours(double alt, double dec) {
+              return Math.toDegrees(Math.acos((Math.sin(alt) - Math.sin(LAT) * Math.sin(dec))
+                / (Math.cos(LAT) * Math.cos(dec)))) / 15;
+            }
+          }
+          EOF
+          cat > app/src/main/java/uz/tahorat/Alarm.java <<'EOF'
+          package uz.tahorat;
+          import android.app.*;
+          import android.content.*;
+          import android.os.Build;
+          import java.time.*;
+          public class Alarm extends BroadcastReceiver {
+            @Override public void onReceive(Context c, Intent i) {
+              String name = i.getStringExtra("name");
+              if (name != null) {
+                NotificationManager n = c.getSystemService(NotificationManager.class);
+                n.createNotificationChannel(new NotificationChannel("namoz", "Namoz vaqtlari", NotificationManager.IMPORTANCE_HIGH));
+                boolean has = c.getSharedPreferences("t", 0).getBoolean("has", false);
+                PendingIntent open = PendingIntent.getActivity(c, 1, new Intent(c, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                n.notify(1, new Notification.Builder(c, "namoz")
+                  .setSmallIcon(android.R.drawable.ic_popup_reminder)
+                  .setContentTitle(name + " vaqti kirdi")
+                  .setContentText(has ? "Belgingiz: tahorat bor" : "Belgingiz: tahorat yoʻq")
+                  .setContentIntent(open).setAutoCancel(true).build());
+              }
+              schedule(c);
+            }
+            static void schedule(Context c) {
+              long now = System.currentTimeMillis();
+              LocalDate today = LocalDate.now(Times.ZONE);
+              for (int day = 0; day < 2; day++) {
+                ZonedDateTime[] t = Times.of(today.plusDays(day));
+                for (int k = 0; k < 5; k++) {
+                  long at = t[k].toInstant().toEpochMilli();
+                  if (at <= now + 1000) continue;
+                  PendingIntent p = PendingIntent.getBroadcast(c, 0,
+                    new Intent(c, Alarm.class).putExtra("name", Times.NAMES[k]),
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                  AlarmManager a = c.getSystemService(AlarmManager.class);
+                  if (Build.VERSION.SDK_INT < 31 || a.canScheduleExactAlarms())
+                    a.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, p);
+                  else a.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, p);
+                  return;
+                }
+              }
+            }
+          }
+          EOF
+          cat > app/src/main/java/uz/tahorat/MainActivity.java <<'EOF'
+          package uz.tahorat;
+          import android.app.Activity;
+          import android.os.*;
+          import android.view.Gravity;
+          import android.widget.*;
+          import java.time.*;
+          import java.time.format.DateTimeFormatter;
+          public class MainActivity extends Activity {
+            TextView status, times;
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setGravity(Gravity.CENTER);
+              box.setPadding(48, 96, 48, 96);
+              status = text(box, 34);
+              button(box, "Tahoratim bor", true);
+              button(box, "Tahoratim yoʻq", false);
+              times = text(box, 20);
+              ScrollView s = new ScrollView(this);
+              s.setFillViewport(true);
+              s.addView(box);
+              setContentView(s);
+              if (Build.VERSION.SDK_INT >= 33)
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+            }
+            @Override protected void onResume() {
+              super.onResume();
+              show();
+              Alarm.schedule(this);
+            }
+            TextView text(LinearLayout box, int size) {
+              TextView v = new TextView(this);
+              v.setTextSize(size);
+              v.setGravity(Gravity.CENTER);
+              v.setPadding(0, 40, 0, 40);
+              box.addView(v);
+              return v;
+            }
+            void button(LinearLayout box, String label, boolean has) {
+              Button v = new Button(this);
+              v.setText(label);
+              v.setTextSize(20);
+              v.setOnClickListener(x -> {
+                getSharedPreferences("t", 0).edit().putBoolean("has", has).apply();
+                show();
+              });
+              box.addView(v, new LinearLayout.LayoutParams(-1, -2));
+            }
+            void show() {
+              android.content.SharedPreferences p = getSharedPreferences("t", 0);
+              status.setText(!p.contains("has") ? "Belgilanmagan" : p.getBoolean("has", false) ? "Tahorat bor" : "Tahorat yoʻq");
+              ZonedDateTime[] t = Times.of(LocalDate.now(Times.ZONE));
+              String s = "Fargʻona, bugun\n";
+              for (int i = 0; i < 5; i++) s += "\n" + Times.NAMES[i] + "   " + t[i].format(DateTimeFormatter.ofPattern("HH:mm"));
+              times.setText(s);
+            }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tahorat-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
